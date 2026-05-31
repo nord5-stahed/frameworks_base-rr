@@ -159,17 +159,6 @@ public:
     void setBufferConsumer(const sp<BufferItemConsumer>& consumer) { mConsumer = consumer; }
     BufferItemConsumer* getBufferConsumer() { return mConsumer.get(); }
 
-    OplusBufferConsumer* getOplusBufferConsumer() {
-        if (mOplusConsumer == nullptr && mConsumer != nullptr) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            mOplusConsumer =
-                    sp<OplusBufferConsumer>::make(mConsumer->getIGraphicBufferConsumer());
-#pragma clang diagnostic pop
-        }
-        return mOplusConsumer.get();
-    }
-
 #if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
     void setSurface(const sp<Surface>& surface) {
         mSurface = surface;
@@ -201,7 +190,6 @@ private:
 
     List<BufferItem*> mBuffers;
     sp<BufferItemConsumer> mConsumer;
-    sp<OplusBufferConsumer> mOplusConsumer;
 #if COM_ANDROID_GRAPHICS_LIBGUI_FLAGS(WB_MEDIA_MIGRATION)
     sp<Surface> mSurface;
 #else
@@ -372,6 +360,44 @@ static BufferItemConsumer* ImageReader_getBufferConsumer(JNIEnv* env, jobject th
 
     return ctx->getBufferConsumer();
 }
+
+#ifdef __ANDROID__
+// OnePlus camera (APS) extension. Mirrors stock libandroid_runtime's
+// ImageReader.nativeGetConsumer: returns the IGraphicBufferConsumer that backs this
+// ImageReader's BufferItemConsumer as a raw native pointer (jlong). The OnePlus camera
+// SDK (ApsUtils.getConsumerPtr) reflects this method and hands the pointer to the native
+// APS addPreviewFrameBuff path to attach a zero-copy preview consumer. Without it the SDK
+// throws NoSuchMethodException, loses the APS zero-copy consumer attach and falls back to
+// per-frame buffer handling, producing a preview buffer-return backlog. The returned
+// IGraphicBufferConsumer stays alive via ConsumerBase::mConsumer (the BufferItemConsumer
+// holds a strong reference for its lifetime), matching stock semantics.
+// Gated on __ANDROID__ because the host-build libgui stub (libs/hostgraphics/) does not
+// expose getIGraphicBufferConsumer(); this method is only meaningful on-device anyway.
+static jlong ImageReader_getConsumer(JNIEnv* env, jobject thiz)
+{
+    ALOGV("%s:", __FUNCTION__);
+    JNIImageReaderContext* const ctx = ImageReader_getContext(env, thiz);
+    if (ctx == NULL) {
+        jniThrowRuntimeException(env, "ImageReaderContext is not initialized");
+        return 0;
+    }
+
+    BufferItemConsumer* bufferConsumer = ctx->getBufferConsumer();
+    if (bufferConsumer == NULL) {
+        jniThrowRuntimeException(env, "Buffer consumer is uninitialized");
+        return 0;
+    }
+
+    // getIGraphicBufferConsumer() is marked deprecated upstream as a refactoring signal,
+    // but it is the only public API path to the IGraphicBufferConsumer from outside the
+    // ConsumerBase class hierarchy. This is an intentional OEM compatibility bridge; the
+    // deprecation warning is suppressed here rather than being propagated as a build error.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    return reinterpret_cast<jlong>(bufferConsumer->getIGraphicBufferConsumer().get());
+#pragma GCC diagnostic pop
+}
+#endif // __ANDROID__
 
 static void Image_setBufferItem(JNIEnv* env, jobject thiz,
         const BufferItem* buffer)
@@ -798,17 +824,6 @@ static jobject ImageReader_getSurface(JNIEnv* env, jobject thiz)
 }
 #endif
 
-// Oplus Live Photo: stock libandroid_runtime exposes nativeGetConsumer() which returns
-// the IGraphicBufferConsumer* for this ImageReader. OplusCamera reflects on it and passes
-// the pointer into HardwareBufferUtils.generateAddress() / attach-to-buffer-queue.
-static jlong ImageReader_getConsumer(JNIEnv* env, jobject thiz) {
-    JNIImageReaderContext* const ctx = ImageReader_getContext(env, thiz);
-    if (ctx == nullptr) {
-        return 0;
-    }
-    return reinterpret_cast<jlong>(ctx->getOplusBufferConsumer());
-}
-
 static void Image_getLockedImage(JNIEnv* env, jobject thiz, LockedImage *image,
         uint64_t ndkReaderUsage) {
     ALOGV("%s", __FUNCTION__);
@@ -1070,6 +1085,7 @@ static jobject Image_getHardwareBuffer(JNIEnv* env, jobject thiz) {
     return android_hardware_HardwareBuffer_createFromAHardwareBuffer(env, b);
 }
 
+#ifdef TARGET_SHIPS_OPLUS_CAM
 // OnePlus camera (APS) extension. Mirrors stock libandroid_runtime's
 // nativeGetOplusHardwareBuffer: hands back a HardwareBuffer whose native object is a
 // heap-allocated sp<GraphicBuffer> holder (NOT an AHardwareBuffer*), constructed via the
@@ -1095,6 +1111,7 @@ static jobject Image_getOplusHardwareBuffer(JNIEnv* env, jobject thiz) {
     return env->NewObject(sHbClass, sHbHolderCtor,
             reinterpret_cast<jlong>(holder), JNI_TRUE);
 }
+#endif  // TARGET_SHIPS_OPLUS_CAM
 #endif
 
 } // extern "C"
@@ -1109,8 +1126,8 @@ static const JNINativeMethod gImageReaderMethods[] =
          {"nativeImageSetup", "(Landroid/media/Image;)I", (void*)ImageReader_imageSetup},
          {"nativeGetSurface", "()Landroid/view/Surface;", (void*)ImageReader_getSurface},
          {"nativeDetachImage", "(Landroid/media/Image;Z)I", (void*)ImageReader_detachImage},
-         {"nativeGetConsumer", "()J", (void*)ImageReader_getConsumer},
 #ifdef __ANDROID__
+         {"nativeGetConsumer", "()J", (void*)ImageReader_getConsumer},
          {"nativeCreateImagePlanes",
           "(ILandroid/graphics/GraphicBuffer;IIIIII)[Landroid/media/ImageReader$ImagePlane;",
           (void*)ImageReader_createImagePlanes},
@@ -1131,6 +1148,10 @@ static const JNINativeMethod gImageMethods[] = {
          (void*)Image_getHardwareBuffer},
         {"nativeGetOplusHardwareBuffer", "()Landroid/hardware/HardwareBuffer;",
          (void*)Image_getOplusHardwareBuffer},
+#ifdef TARGET_SHIPS_OPLUS_CAM
+        {"nativeGetOplusHardwareBuffer", "()Landroid/hardware/HardwareBuffer;",
+         (void*)Image_getOplusHardwareBuffer},
+#endif  // TARGET_SHIPS_OPLUS_CAM
 #endif
 };
 
